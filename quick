@@ -1,0 +1,191 @@
+const axios = require("axios");
+const cheerio = require("cheerio");
+const fs = require("fs");
+const path = require("path");
+const { pool } = require("../db");
+
+// --- ФУНКЦИЯ ДЛЯ ПАРСИНГА ДАТЫ И ВРЕМЕНИ ---
+// Разделяет строку типа "18 ноября 14:30" на дату и время
+function parseDateTimeString(dateTimeStr) {
+  if (!dateTimeStr) return { date: '', time: '' };
+  
+  // Ищем время в формате HH:MM в конце строки
+  const timeMatch = dateTimeStr.match(/(\d{1,2}):(\d{2})\s*$/);
+  
+  if (timeMatch) {
+    // Есть время в конце
+    const time = timeMatch[0].trim();
+    const date = dateTimeStr.substring(0, timeMatch.index).trim();
+    return { date, time };
+  }
+  
+  // Время не найдено, вся строка — это дата
+  return { date: dateTimeStr.trim(), time: '' };
+}
+
+const CITY_SOURCES = {
+  "severodvinsk-dramteatr": { city: "Северодвинск", name: "Драмтеатр Северодвинска", street: "ул. Ломоносова", house: "77", category: "Театр" },
+  "arhangelsk-iak-gostinye-dvory": { city: "Архангельск", name: "ИАК Гостиные дворы", category: "Выставки", street: "Набережная Северной Двины", house: "71" },
+  "arhangelsk-severnyj-hor": { city: "Архангельск", name: "Северный хор", category: "Концерты", street: "проспект Троицкий", house: "56" },
+  "pomorskaya-filarmoniya": { city: "Архангельск", name: "Поморская филармония", category: "Концерты", street: "ул. Карла Маркса", house: "3" },
+  "arhangelsk-teatr-lomonosova": { city: "Архангельск", name: "Театр драмы им. Ломоносова", category: "Театр", street: "наб. Северной Двины", house: "93" },
+  "arhangelsk-teatr-kukol": { city: "Архангельск", name: "Театр кукол", category: "Театр", street: "ул. Поморская", house: "3" },
+  "arhangelsk-gkc": { city: "Архангельск", name: "Городской культурный центр", category: "Концерты", street: "ул. Суфтина", house: "4" },
+  "arhangelsk-centr-solombala-art": { city: "Архангельск", name: "Центр культуры «Соломбала-Арт»", category: "Концерты", street: "ул. Советская", house: "164" },
+  "severodvinsk-dobro": { city: "Северодвинск", name: "Добро.ру", category: "Благотворительность", url: "https://dobro.ru/search?d_s=1&location%5Btitle%5D=%D0%A1%D0%B5%D0%B2%D0%B5%D1%80%D0%BE%D0%B4%D0%B2%D0%B8%D0%BD%D1%81%D0%BA" }
+};
+
+function detectCategory(title, baseCategory = "Другое") {
+  title = title.toLowerCase();
+  if (/театр|драма|спектакл/.test(title)) return "Театр";
+  if (/концерт|оркестр|хор|филармон/.test(title)) return "Концерты";
+  if (/фильм|кино|премьера/.test(title)) return "Кино";
+  if (/выставк|галерея|музей/.test(title)) return "Выставки";
+  if (/фестиваль|шоу|праздник/.test(title)) return "Фестивали";
+  if (/спорт|турнир|матч|соревнован/.test(title)) return "Спорт";
+  if (/лекция|семинар|курс|мастер-класс|обучен/.test(title)) return "Образование";
+  return baseCategory;
+}
+
+async function downloadAndRegisterImage(url, eventId) {
+  if (!url) return null;
+  try {
+    const folder = `/var/www/tryvibe/public/event-images/events/${eventId}`;
+    if (!fs.existsSync(folder)) fs.mkdirSync(folder, { recursive: true });
+    const baseName = path.basename(url.split("?")[0]).replace(/\s+/g, "_");
+    const filename = `event_${eventId}_${baseName}`;
+    const filePath = path.join(folder, filename);
+
+    const response = await axios({ url, method: "GET", responseType: "arraybuffer", timeout: 20000 });
+    fs.writeFileSync(filePath, Buffer.from(response.data));
+
+    const res = await pool.query(
+      `INSERT INTO event_images (filename, created_at, event_id, organization_id) VALUES ($1, NOW(), $2, $3) RETURNING id`,
+      [filename, eventId, 16]
+    );
+
+    console.log(`✅ Изображение для события ${eventId} сохранено`);
+    return res.rows[0].id;
+  } catch (err) {
+    console.error("⚠️ Ошибка при обработке изображения:", err.message);
+    return null;
+  }
+}
+
+async function scrapeEvents(citySlug) {
+  const info = CITY_SOURCES[citySlug];
+  if (!info) throw new Error(`Неизвестный источник: ${citySlug}`);
+
+  const events = [];
+
+  // --- Парсинг Добро.ру ---
+  if (info.url) {
+    console.log(`🟢 Загружаю Добро.ру ${info.url}`);
+    const { data: html } = await axios.get(info.url, { headers: { "User-Agent": "Mozilla/5.0" } });
+    const $ = cheerio.load(html);
+
+    $("article.CardSearch_card__Z3I3g").each((_, el) => {
+      const title = $(el).find(".CardSearch_card__name--text__gSIJR").text().trim();
+      const linkPartial = $(el).find(".CardSearch_card__name__EmLIB").attr("href");
+      const link = linkPartial ? `https://dobro.ru${linkPartial}` : null;
+      const img = $(el).find(".CardSearch_card__image__LpKON").attr("src");
+      const dateStr = $(el).find(".CardSearch_card__info__x1tpL span").first().text().trim();
+      const timeStr = $(el).find(".CardSearch_card__info__x1tpL span").eq(1).text().trim();
+      // --- УНИФИЦИРОВАНО: всегда в формате { date, time } ---
+      const dates = dateStr ? [{ date: dateStr.trim(), time: timeStr.trim() }] : [];
+      const category = $(el).find(".Category_category__name__0MkkL").text().trim() || info.category;
+
+      if (title && link) events.push({ title, link, img, dates, category });
+    });
+  }
+
+  // --- Парсинг QuickTickets ---
+  const quickUrl = `https://quicktickets.ru/${citySlug}`;
+  console.log(`🟢 Загружаю QuickTickets ${quickUrl}`);
+  try {
+    const { data: html } = await axios.get(quickUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
+    const $ = cheerio.load(html);
+
+    $("#elems-list .elem[data-elem-type='event']").each((_, el) => {
+      const title = $(el).find("h3 .underline").first().text().trim();
+      const link = $(el).find("h3 a").attr("href");
+      const img = $(el).find("img.polaroid").attr("src");
+      const desc = $(el).find(".d").text().trim();
+      const dates = [];
+      $(el).find(".sessions .session-column span.underline").each((_, d) => {
+        const dateTimeStr = $(d).text().trim();
+        if (dateTimeStr) {
+          // --- ИСПРАВЛЕНО: разделяем дату и время ---
+          const { date, time } = parseDateTimeString(dateTimeStr);
+          dates.push({ date, time });
+        }
+      });
+      if (title && link) events.push({ title, link: link.startsWith("http") ? link : `https://quicktickets.ru${link}`, img, desc, dates, category: detectCategory(title, info.category) });
+    });
+  } catch (err) {
+    console.log("ℹ️ QuickTickets недоступен или нет событий:", err.message);
+  }
+
+  console.log(`🔹 Найдено ${events.length} событий (${info.city})`);
+
+  for (const ev of events) {
+    try {
+      // --- Проверка дубликатов ---
+      const dup = await pool.query(
+        `SELECT id FROM events 
+         WHERE (announcement_link = $1 OR LOWER(TRIM(name)) = LOWER(TRIM($2))) 
+           AND (dates @> $3::jsonb OR $3::jsonb = '[]') 
+         LIMIT 1`,
+        [ev.link, ev.title, JSON.stringify(ev.dates || [])]
+      );
+      if (dup.rows.length > 0) {
+        console.log(`⚪ Пропуск (дубликат): ${ev.title}`);
+        continue;
+      }
+
+      // --- Вставка события ---
+      const insert = await pool.query(
+        `INSERT INTO events 
+         (name, description, city, category, announcement_link, status, created_at, dates) 
+         VALUES ($1, $2, $3, $4, $5, 'pending', NOW(), $6::jsonb) 
+         RETURNING id`,
+        [ev.title, ev.desc || "", info.city, ev.category, ev.link, JSON.stringify(ev.dates || [])]
+      );
+
+      const eventId = insert.rows[0]?.id;
+      if (eventId && ev.img) {
+        const imageId = await downloadAndRegisterImage(ev.img, eventId);
+        if (imageId) await pool.query(`UPDATE events SET image_id = $1 WHERE id = $2`, [imageId, eventId]);
+      }
+
+      console.log(`🟢 Добавлено событие ID ${eventId}: ${ev.title}`);
+    } catch (err) {
+      console.error(`⚠️ Ошибка при обработке "${ev.title}":`, err.message);
+    }
+  }
+};
+
+// --- Экспорт для роутера ---
+exports.fetchQuickTicketsAnnouncements = async (req, res) => {
+  try {
+    const city = req.query.city;
+    if (city) {
+      if (!CITY_SOURCES[city]) return res.status(400).json({ error: "Неизвестный slug площадки" });
+      await scrapeEvents(city);
+      return res.json({ success: true, message: `События ${city} успешно загружены` });
+    }
+
+    console.log("🚀 Массовый парсинг всех площадок...");
+    for (const slug of Object.keys(CITY_SOURCES)) {
+      console.log("============================");
+      console.log(`📍 Парсим ${slug} (${CITY_SOURCES[slug].city})`);
+      console.log("============================");
+      await scrapeEvents(slug);
+    }
+
+    res.json({ success: true, message: "✅ Все афиши успешно загружены" });
+  } catch (err) {
+    console.error("❌ Ошибка при парсинге:", err.message);
+    res.status(500).json({ error: "Ошибка при парсинге афиш" });
+  }
+};
